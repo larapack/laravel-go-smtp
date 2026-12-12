@@ -8,6 +8,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http/httptest"
 	"net/textproto"
@@ -16,8 +18,85 @@ import (
 	"time"
 
 	smtp "github.com/larapack/laravel-go-smtp"
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
 	"go.laravel.com/mail"
 )
+
+func TestPackageRegistrationSendsThroughLaravelMailer(t *testing.T) {
+	body := make(chan string, 1)
+	host, port := relay(t, func(conn net.Conn) error {
+		reader := textproto.NewReader(bufio.NewReader(conn))
+		fmt.Fprint(conn, "220 test relay\r\n")
+		var commands []string
+		for {
+			line, err := reader.ReadLine()
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.HasPrefix(line, "EHLO "):
+				fmt.Fprint(conn, "250 test relay\r\n")
+			case strings.HasPrefix(line, "MAIL "), strings.HasPrefix(line, "RCPT "):
+				commands = append(commands, line)
+				fmt.Fprint(conn, "250 ok\r\n")
+			case line == "DATA":
+				if got := strings.Join(commands, "\n"); got != "MAIL FROM:<sender@example.test>\nRCPT TO:<to@example.test>" {
+					return fmt.Errorf("unexpected SMTP envelope: %q", got)
+				}
+				fmt.Fprint(conn, "354 send message\r\n")
+				message, err := reader.ReadDotBytes()
+				if err != nil {
+					return err
+				}
+				body <- string(message)
+				fmt.Fprint(conn, "250 accepted\r\n")
+				if err := expectCommand(reader, "QUIT"); err != nil {
+					return err
+				}
+				fmt.Fprint(conn, "221 bye\r\n")
+				return nil
+			default:
+				return fmt.Errorf("unexpected command %q", line)
+			}
+		}
+	})
+	transport, err := smtp.New(smtp.Config{Host: host, Port: port, Security: smtp.Plaintext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Mail.Mailer = "smtp"
+	cfg.Mail.FromAddress = "sender@example.test"
+	cfg.Mail.FromName = "Audit"
+	app, err := laravel.New(laravel.Options{
+		Config: cfg,
+		Register: func(registrar *laravel.Registrar) error {
+			registrar.Mailer("smtp", transport)
+			return nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	err = mail.To(mail.Addr("to@example.test")).Send(app.Context(t.Context()), mail.Message{
+		Subject: "registered",
+		Text:    "sent through Laravel",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-body:
+		if !strings.Contains(got, "Subject: registered") || !strings.Contains(got, "sent through Laravel") {
+			t.Fatalf("unexpected MIME message: %s", got)
+		}
+	default:
+		t.Fatal("Laravel did not deliver a message to the SMTP relay")
+	}
+}
 
 func TestDeliveryAndRejection(t *testing.T) {
 	for _, status := range []int{250, 450, 550} {
@@ -237,6 +316,57 @@ func TestRequiresSMTPUTF8ForInternationalizedAddress(t *testing.T) {
 	email.BCC[0].Email = "søren@example.test"
 	if err := transport.Send(t.Context(), email); err == nil || !strings.Contains(err.Error(), "SMTPUTF8") {
 		t.Fatalf("expected missing SMTPUTF8 error, got %v", err)
+	}
+}
+
+func TestUsesSMTPUTF8WhenRelayAdvertisesIt(t *testing.T) {
+	host, port := relay(t, func(conn net.Conn) error {
+		reader := textproto.NewReader(bufio.NewReader(conn))
+		fmt.Fprint(conn, "220 test relay\r\n")
+		if err := expectCommand(reader, "EHLO "); err != nil {
+			return err
+		}
+		fmt.Fprint(conn, "250-test relay\r\n250 SMTPUTF8\r\n")
+		var commands []string
+		for {
+			line, err := reader.ReadLine()
+			if err != nil {
+				return err
+			}
+			switch {
+			case strings.HasPrefix(line, "MAIL FROM:"):
+				commands = append(commands, line)
+				fmt.Fprint(conn, "250 sender accepted\r\n")
+			case strings.HasPrefix(line, "RCPT TO:"):
+				commands = append(commands, line)
+				fmt.Fprint(conn, "250 recipient accepted\r\n")
+			case line == "DATA":
+				if got := strings.Join(commands, "\n"); got != "MAIL FROM:<sender@example.test> SMTPUTF8\nRCPT TO:<to@example.test>\nRCPT TO:<cc@example.test>\nRCPT TO:<søren@example.test>" {
+					return fmt.Errorf("unexpected SMTPUTF8 envelope: %q", got)
+				}
+				fmt.Fprint(conn, "354 send message\r\n")
+				if _, err := reader.ReadDotBytes(); err != nil {
+					return err
+				}
+				fmt.Fprint(conn, "250 accepted\r\n")
+				if err := expectCommand(reader, "QUIT"); err != nil {
+					return err
+				}
+				fmt.Fprint(conn, "221 bye\r\n")
+				return nil
+			default:
+				return fmt.Errorf("unexpected command %q", line)
+			}
+		}
+	})
+	transport, err := smtp.New(smtp.Config{Host: host, Port: port, Security: smtp.Plaintext})
+	if err != nil {
+		t.Fatal(err)
+	}
+	email := message()
+	email.BCC[0].Email = "søren@example.test"
+	if err := transport.Send(t.Context(), email); err != nil {
+		t.Fatal(err)
 	}
 }
 
