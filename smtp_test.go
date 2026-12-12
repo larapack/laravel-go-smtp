@@ -71,6 +71,7 @@ func TestPackageRegistrationSendsThroughLaravelMailer(t *testing.T) {
 	cfg.Mail.FromName = "Audit"
 	app, err := laravel.New(laravel.Options{
 		Config: cfg,
+		Env:    config.NewEnv(nil),
 		Register: func(registrar *laravel.Registrar) error {
 			registrar.Mailer("smtp", transport)
 			return nil
